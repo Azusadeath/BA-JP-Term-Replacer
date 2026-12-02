@@ -238,7 +238,13 @@ impl Desktop {
                             && self.sources_ready
                             && self.healthy()
                             && self.busy.is_none();
-                        if primary(ui, ready, "预览并应用").clicked() {
+                        let label = if self.migration_saved {
+                            "预览游戏变更"
+                        } else {
+                            "预览并应用"
+                        };
+                        if primary(ui, ready, label).clicked() {
+                            self.migration_saved = false;
                             self.submit("preview", json!({}), "正在比较本次最终变化…");
                         }
                     });
@@ -801,26 +807,6 @@ impl Desktop {
                                     }
                                 });
                         });
-                    }
-                    let migrating = self.busy.as_ref().is_some_and(|busy| {
-                        self.pending
-                            .get(&busy.id)
-                            .is_some_and(|action| action == "migration_start")
-                    });
-                    let available = self.connected && self.healthy() && self.busy.is_none();
-                    if migrating {
-                        ui.colored_label(MUTED, "正在迁移…");
-                    } else if let Some(pending) = self.migration_result() {
-                        let label = format!("待处理 {pending} 段");
-                        if pending == 0 {
-                            ui.colored_label(MUTED, label);
-                        } else if secondary(ui, available, &label).clicked() {
-                            self.open_migration();
-                        }
-                    } else if self.migration_count > 0
-                        && secondary(ui, available, "迁移旧版修改").clicked()
-                    {
-                        self.open_migration();
                     }
                 });
                 ui.add_space(4.);

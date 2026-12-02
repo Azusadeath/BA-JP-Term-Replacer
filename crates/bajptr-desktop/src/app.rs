@@ -71,8 +71,10 @@ pub struct Desktop {
     pub confirm_backup: Option<Value>,
     pub confirm_restore: bool,
     pub confirm_baseline: Option<Value>,
+    pub migration_saved: bool,
     pub migration_count: usize,
     pub migration_form: Option<MigrationForm>,
+    migration_prompted: HashSet<String>,
     pub baseline_check: Value,
     pub baseline: Value,
     pub output_dir: PathBuf,
@@ -168,8 +170,10 @@ impl Desktop {
             confirm_backup: None,
             confirm_restore: false,
             confirm_baseline: None,
+            migration_saved: false,
             migration_count: 0,
             migration_form: None,
+            migration_prompted: HashSet::new(),
             baseline_check: Value::Null,
             baseline: Value::Null,
             output_dir: PathBuf::from("output"),
@@ -220,6 +224,7 @@ impl Desktop {
         Ok(())
     }
     pub fn game_path_changed(&mut self) {
+        self.migration_saved = false;
         self.migration_form = None;
         self.migration_count = 0;
         self.path_dirty = true;
@@ -343,6 +348,7 @@ impl Desktop {
         }
     }
     fn backend_failed(&mut self, message: String) {
+        self.migration_saved = false;
         self.migration_form = None;
         self.migration_count = 0;
         self.backend = None;
@@ -417,8 +423,6 @@ impl Desktop {
     fn set_baseline(&mut self, baseline: Value) {
         if self.baseline["version_id"] != baseline["version_id"] {
             self.sources_ready = false;
-            self.migration_form = None;
-            self.migration_count = 0;
         }
         self.baseline = baseline;
     }
@@ -516,7 +520,6 @@ impl Desktop {
         }
         if changed || game_changed {
             self.clear_promotion_result();
-            self.migration_form = None;
         }
         if changed {
             self.edit_view.selected = None;
@@ -598,30 +601,60 @@ impl Desktop {
             "正在读取这段文本…",
         );
     }
-    pub fn migration_result(&self) -> Option<usize> {
-        let revision = self.revision();
-        self.migration_form
+    pub(crate) fn migration_progress_path(&self) -> Option<PathBuf> {
+        self.data_path
             .as_ref()
-            .filter(|form| {
-                form.plan["revision"] == revision
-                    && form.plan["version"] == self.baseline["version_id"]
-            })
-            .map(MigrationForm::pending_count)
+            .map(|data| data.join(".gui/migration-review.json"))
+    }
+    pub(crate) fn save_migration_progress(&mut self, progress: &Value) {
+        if let Some(path) = self.migration_progress_path() {
+            let saved = (|| -> bajptr_project::Result<()> {
+                let expected = bajptr_project::storage::revision(&path)?;
+                bajptr_project::storage::atomic_write(
+                    &path,
+                    &serde_json::to_vec(progress)?,
+                    Some(&expected),
+                )?;
+                Ok(())
+            })();
+            if let Err(error) = saved {
+                self.log(
+                    format!("迁移草稿未保存：{error}"),
+                    Some(crate::logging::Level::Warning),
+                );
+            }
+        }
+    }
+    fn open_migration_once(&mut self) {
+        let key = format!("{}:{}", self.game, text(&self.baseline, "version_id"));
+        if self.connected && self.migration_count > 0 && self.migration_prompted.insert(key) {
+            self.open_migration();
+        }
+    }
+    pub(crate) fn retry_migration_after_check(&mut self) {
+        let key = format!("{}:{}", self.game, text(&self.baseline, "version_id"));
+        self.migration_prompted.remove(&key);
     }
     pub fn open_migration(&mut self) {
-        if let Some(pending) = self.migration_result() {
-            if pending > 0
-                && let Some(form) = &mut self.migration_form
-            {
-                form.open = true;
-            }
+        let revision = self.revision();
+        let version = text(&self.baseline, "version_id");
+        if let Some(form) = &mut self.migration_form
+            && !form.stale
+            && form.plan["revision"] == revision
+            && form.plan["version"] == version
+        {
+            form.open = true;
             return;
         }
         self.migration_form = None;
+        let progress = self
+            .migration_progress_path()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
         self.submit(
-            "migration_start",
-            json!({"revision":self.revision()}),
-            "正在迁移…",
+            "migration_preview",
+            json!({"revision":revision,"progress":progress}),
+            "正在核对旧版修改…",
         );
     }
     fn clear_promotion_result(&mut self) {
@@ -821,8 +854,14 @@ impl Desktop {
                     }
                     "migration_find" | "migration_commit" => {
                         if let Some(form) = &mut self.migration_form {
+                            form.stale = message.contains("已失效")
+                                || message.contains("已变化")
+                                || message.contains("已被其他");
                             form.error = message;
                         }
+                    }
+                    "migration_preview" => {
+                        self.error = Some(message);
                     }
                     "remove_batch_member" => {
                         if let Some(form) = &mut self.batch_scope {
@@ -995,13 +1034,12 @@ impl Desktop {
                         "ready" => {
                             self.confirm_baseline = None;
                             self.migration_count = count(&data, "migration_count") as usize;
-                            if let Some(form) = &self.migration_form
-                                && form.plan["token"] != self.baseline_check["token"]
-                            {
-                                self.migration_form = None;
-                            }
                             self.status = "底稿已就绪。".into();
-                            self.background_tables();
+                            if self.sources_ready {
+                                self.open_migration_once();
+                            } else {
+                                self.background_tables();
+                            }
                         }
                         "blocked" => {
                             self.confirm_baseline = None;
@@ -1059,31 +1097,51 @@ impl Desktop {
                         );
                     }
                 }
+                "migration_preview" => {
+                    if slice(&data, "items").is_empty() {
+                        self.migration_form = None;
+                        self.migration_count = 0;
+                        self.status = "底稿已就绪。".into();
+                    } else {
+                        self.migration_count = slice(&data, "items").len();
+                        let mut form = MigrationForm::new(data);
+                        if let Some(path) = self.migration_progress_path()
+                            && let Ok(bytes) = std::fs::read(path)
+                            && let Ok(progress) = serde_json::from_slice(&bytes)
+                        {
+                            form.restore_progress(&progress);
+                        }
+                        self.migration_form = Some(form);
+                        self.status = "迁移方案已就绪。".into();
+                    }
+                }
                 "migration_find" => {
                     if let Some(form) = &mut self.migration_form {
                         form.error.clear();
                         form.apply_search_result(&data);
                     }
                 }
-                "migration_start" | "migration_commit" => {
-                    let previous = self.migration_form.take();
+                "migration_commit" => {
                     self.apply_worker_state(data["state"].clone(), edits);
-                    let mut form = MigrationForm::new(data["plan"].clone());
-                    form.open = false;
-                    if let Some(previous) = previous {
-                        form.open = previous.open && form.pending_count() > 0;
-                        form.filter = previous.filter;
-                        form.sync_selection();
-                        if form.selected.is_none() {
-                            form.filter.clear();
-                            form.sync_selection();
-                        }
-                    }
-                    self.migration_form = Some(form);
-                    self.status.clear();
-                    if let Some(backup) = data["backup"].as_str() {
-                        self.log(format!("迁移前的修改记录已备份：{backup}"), None);
-                    }
+                    self.migration_form = None;
+                    self.migration_saved = true;
+                    self.application = "修改已保存，尚未应用".into();
+                    self.save_migration_progress(&Value::Null);
+                    self.migration_count = count(&data, "remaining") as usize;
+                    self.tab = 0;
+                    self.status = if self.migration_count == 0 {
+                        format!("已迁移 {} 段。", count(&data, "count"))
+                    } else {
+                        format!(
+                            "已迁移 {} 段，{} 段待处理。",
+                            count(&data, "count"),
+                            self.migration_count
+                        )
+                    };
+                    self.log(
+                        format!("迁移前的修改记录已备份：{}", text(&data, "backup")),
+                        None,
+                    );
                 }
                 "tables" => {
                     self.tables = data.as_array().cloned().unwrap_or_default();
@@ -1116,6 +1174,9 @@ impl Desktop {
                         );
                     }
                     self.restore_context_status();
+                    if self.sources_ready {
+                        self.open_migration_once();
+                    }
                 }
                 "sources_ack" => {
                     self.apply_worker_state(data, edits);
@@ -1282,6 +1343,8 @@ impl Desktop {
                     self.template_changed = None;
                     self.show_edits = false;
                     self.migration_form = None;
+                    self.migration_saved = false;
+                    self.migration_prompted.clear();
                     self.log(
                         format!(
                             "恢复前的数据已保留在 {}。再次恢复时可选择该目录的 info.json。",
@@ -1360,7 +1423,13 @@ impl eframe::App for Desktop {
                             let reconnect = self.data_path.is_some()
                                 && (self.backend.is_none()
                                     || (!self.loaded && self.busy.is_none()));
+                            let show_migration = !modal
+                                && self.connected
+                                && self.tab != 2
+                                && self.busy.is_none()
+                                && self.migration_count > 0;
                             let reserve = 120.
+                                + if show_migration { 136. } else { 0. }
                                 + if reconnect { 128. } else { 0. }
                                 + if cancellable { 128. } else { 0. }
                                 + if application.is_some() {
@@ -1403,6 +1472,16 @@ impl eframe::App for Desktop {
                                         .truncate()
                                         .show_tooltip_when_elided(false),
                                 );
+                            }
+                            if show_migration
+                                && secondary(
+                                    ui,
+                                    true,
+                                    &format!("继续迁移（{} 段）", self.migration_count),
+                                )
+                                .clicked()
+                            {
+                                self.open_migration();
                             }
                             if cancellable && secondary(ui, true, "取消任务").clicked() {
                                 self.cancel();
@@ -1801,96 +1880,12 @@ mod view_tests {
     }
 
     #[test]
-    fn tools_replaces_migration_action_with_the_remaining_count() {
-        let ctx = egui::Context::default();
-        crate::theme::install(&ctx);
-        let mut app = Desktop::initial();
-        app.connected = true;
-        app.migration_count = 1;
-        app.baseline = json!({"version_id":"test-version"});
-        let draw = |app: &mut Desktop, events| {
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(900., 620.),
-                    )),
-                    events,
-                    ..Default::default()
-                },
-                |ui| app.tools_page(ui),
-            );
-            output.textures_delta.clear();
-            output
-                .shapes
-                .into_iter()
-                .filter_map(|shape| match shape.shape {
-                    egui::Shape::Text(text) => Some((
-                        text.galley.text().to_owned(),
-                        egui::Rect::from_min_size(text.pos, text.galley.size()),
-                    )),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        let labels = draw(&mut app, vec![]);
-        assert!(labels.iter().any(|(label, _)| label == "迁移旧版修改"));
-        app.pending.insert(7, "migration_start".into());
-        app.busy = Some(Busy {
-            id: 7,
-            cancellable: true,
-        });
-        let labels = draw(&mut app, vec![]);
-        assert!(labels.iter().any(|(label, _)| label == "正在迁移…"));
-        assert!(!labels.iter().any(|(label, _)| label == "迁移旧版修改"));
-        app.pending.clear();
-        app.busy = None;
-        for (items, expected) in [(json!([{}]), "待处理 1 段"), (json!([]), "待处理 0 段")]
-        {
-            let mut form = MigrationForm::new(
-                json!({"revision":app.revision(),"version":"test-version","items":items}),
-            );
-            form.open = false;
-            app.migration_form = Some(form);
-            let labels = draw(&mut app, vec![]);
-            let pos = labels
-                .iter()
-                .find(|(label, _)| label == expected)
-                .unwrap()
-                .1
-                .center();
-            assert!(!labels.iter().any(|(label, _)| label == "迁移旧版修改"));
-            for pressed in [true, false] {
-                draw(
-                    &mut app,
-                    vec![
-                        egui::Event::PointerMoved(pos),
-                        egui::Event::PointerButton {
-                            pos,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            modifiers: egui::Modifiers::NONE,
-                        },
-                    ],
-                );
-            }
-            assert_eq!(
-                app.migration_form.as_ref().unwrap().open,
-                expected == "待处理 1 段"
-            );
-            assert!(app.pending.is_empty());
-        }
-        app.set_baseline(json!({"version_id":"another-version"}));
-        assert_eq!(app.migration_result(), None);
-    }
-
-    #[test]
-    fn migration_review_saves_checked_targets_and_keeps_long_lists_above_actions() {
+    fn migration_review_confirms_then_advances_and_keeps_long_lists_above_actions() {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         let mut app = Desktop::initial();
         let mut items = vec![
-            json!({"group_key":"subset","original":"原文二","replacement":"结果二","table":"LocalizeDBSchema","candidates":[{"row":["Text",1,0,"原文二"],"context":"上下文甲"},{"row":["Text",2,0,"原文二"],"context":"上下文乙"}]}),
+            json!({"group_key":"subset","original":"原文二","replacement":"结果二","table":"LocalizeDBSchema","candidates":[{"row":["Text",1,0,"原文二"],"context":"上下文甲"}]}),
         ];
         for n in 0..504 {
             items.push(json!({"group_key":format!("item-{n}"),"original":format!("列表原文{n}"),"replacement":format!("列表结果{n}"),"table":"LocalizeDBSchema","candidates":[{"row":["Text",n*2+3,0,format!("列表原文{n}")],"context":"上下文甲"},{"row":["Text",n*2+4,0,format!("列表原文{n}")],"context":"上下文乙"}]}));
@@ -1898,7 +1893,7 @@ mod view_tests {
         app.migration_form = Some(MigrationForm::new(
             json!({"nonce":"plan","revision":0,"items":items}),
         ));
-        assert_eq!(app.migration_form.as_ref().unwrap().selected_count(), 0);
+        assert_eq!(app.migration_form.as_ref().unwrap().confirmed_count(), 0);
         let mut frame = 0;
         let mut draw = |app: &mut Desktop, events| {
             frame += 1;
@@ -1932,7 +1927,11 @@ mod view_tests {
         for _ in 0..3 {
             labels = draw(&mut app, vec![]);
         }
-        let save = labels.iter().find(|(t, ..)| t == "保存 0 段").unwrap().1;
+        let save = labels
+            .iter()
+            .find(|(t, ..)| t == "保存 0 段迁移")
+            .unwrap()
+            .1;
         assert!(save.bottom() < 620.);
         let rows: Vec<_> = labels
             .iter()
@@ -1956,15 +1955,15 @@ mod view_tests {
         };
         let position = labels
             .iter()
-            .find(|(t, ..)| t.ends_with("记录 1 · 字段 0"))
+            .find(|(t, ..)| t == "采用建议")
             .unwrap()
             .1
             .center();
         for pressed in [true, false] {
             draw(&mut app, click(position, pressed));
         }
-        assert_eq!(app.migration_form.as_ref().unwrap().selected_count(), 1);
-        assert_eq!(app.migration_form.as_ref().unwrap().selected, Some(0));
+        assert_eq!(app.migration_form.as_ref().unwrap().confirmed_count(), 1);
+        assert_eq!(app.migration_form.as_ref().unwrap().selected, Some(1));
         assert_eq!(
             app.migration_form.as_ref().unwrap().payload()["choices"][0],
             json!({"item":0,"candidate":0})
@@ -2008,15 +2007,28 @@ mod view_tests {
                 assert!(clip.bottom() < save.top());
             }
         }
-        assert_eq!(app.migration_form.as_ref().unwrap().selected_count(), 1);
-        assert!(labels.iter().any(|(t, ..)| t == "保存 1 段"));
+        assert_eq!(app.migration_form.as_ref().unwrap().confirmed_count(), 1);
+        assert!(labels.iter().any(|(t, ..)| t == "保存 1 段迁移"));
+        let position = labels
+            .iter()
+            .find(|(t, ..)| t == "待保存详情")
+            .unwrap()
+            .1
+            .center();
+        for pressed in [true, false] {
+            draw(&mut app, click(position, pressed));
+        }
+        for _ in 0..3 {
+            labels = draw(&mut app, vec![]);
+        }
+        assert!(labels.iter().any(|(t, ..)| t == "本次暂缓"));
         app.migration_form.as_mut().unwrap().plan["version"] = json!("test-version");
         app.baseline = json!({"version_id":"test-version"});
         app.migration_form.as_mut().unwrap().open = false;
         assert!(!app.modal());
         app.open_migration();
         assert!(app.migration_form.as_ref().unwrap().open);
-        assert_eq!(app.migration_form.as_ref().unwrap().selected_count(), 1);
+        assert_eq!(app.migration_form.as_ref().unwrap().confirmed_count(), 1);
         assert!(app.pending.is_empty());
     }
     #[test]

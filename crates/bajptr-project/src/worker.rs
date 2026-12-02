@@ -48,7 +48,6 @@ pub fn cancellable(action: &str) -> bool {
                 | "baseline_commit"
                 | "baseline_rebuild_commit"
                 | "migration_commit"
-                | "migration_start"
                 | "restore"
                 | "apply"
                 | "combined_save"

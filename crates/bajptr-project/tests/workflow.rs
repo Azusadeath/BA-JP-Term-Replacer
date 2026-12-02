@@ -2620,7 +2620,7 @@ fn migration_after_update_preserves_pairs_backs_up_and_rejects_stale_or_cancelle
         "baseline_commit",
         json!({"token":check["baseline_status"]["token"]}),
     );
-    assert_eq!(call(&mut p, "check", json!({}))["migration_count"], 2);
+    assert_eq!(call(&mut p, "check", json!({}))["migration_count"], 1);
     let plan = call(&mut p, "migration_preview", json!({}));
     assert_eq!(plan["items"].as_array().unwrap().len(), 1);
     assert_eq!(plan["items"][0]["kind"], "exact");
@@ -2638,9 +2638,14 @@ fn migration_after_update_preserves_pairs_backs_up_and_rejects_stale_or_cancelle
     );
     assert_eq!(fs::read(&edits_path).unwrap(), before);
     fs::write(&hash, b"migration update").unwrap();
-    let saved = call(&mut p, "migration_start", json!({}));
-    assert_eq!(saved["automatic_count"], 1);
-    assert!(saved["plan"]["items"].as_array().unwrap().is_empty());
+    let staged = call(&mut p, "migration_preview", json!({}));
+    assert_eq!(staged["automatic"].as_array().unwrap().len(), 1);
+    assert_eq!(fs::read(&edits_path).unwrap(), before);
+    let saved = call(
+        &mut p,
+        "migration_commit",
+        json!({"nonce":staged["nonce"],"choices":staged["automatic"]}),
+    );
     assert_eq!(fs::read(saved["backup"].as_str().unwrap()).unwrap(), before);
     assert_eq!(p.edits.len(), 2);
     assert!(
@@ -2767,9 +2772,8 @@ fn migration_replays_paired_edits_on_changed_and_moved_baseline_text() {
         json!({"token":checked["baseline_status"]["token"]}),
     );
 
-    let review = call(&mut project, "migration_start", json!({}));
-    assert_eq!(review["automatic_count"], 0);
-    let plan = &review["plan"];
+    let plan = call(&mut project, "migration_preview", json!({}));
+    assert!(plan["automatic"].as_array().unwrap().is_empty());
     let found = call(
         &mut project,
         "migration_find",
@@ -2821,7 +2825,7 @@ fn migration_replays_paired_edits_on_changed_and_moved_baseline_text() {
 }
 
 #[test]
-fn migration_start_saves_unchanged_content_even_when_its_position_moved() {
+fn migration_stages_unchanged_content_even_when_its_position_moved() {
     let f = Fixture::new();
     let mut p = f.ready_project();
     for (keyword, replacement) in [("任务", "自动迁移"), ("老师", "人工迁移")] {
@@ -2859,10 +2863,17 @@ fn migration_start_saves_unchanged_content_even_when_its_position_moved() {
         "baseline_commit",
         json!({"token":check["baseline_status"]["token"]}),
     );
-    let started = call(&mut p, "migration_start", json!({}));
-    assert_eq!(started["automatic_count"], 2);
-    assert!(started["plan"]["items"].as_array().unwrap().is_empty());
-    assert_eq!(started["plan"]["revision"], p.revision);
+    let staged = call(&mut p, "migration_preview", json!({}));
+    assert_eq!(staged["automatic"].as_array().unwrap().len(), 2);
+    assert_eq!(staged["revision"], p.revision);
+    assert_eq!(f.project().edits, old);
+    let saved = call(
+        &mut p,
+        "migration_commit",
+        json!({"nonce":staged["nonce"],"choices":staged["automatic"]}),
+    );
+    assert_eq!(saved["count"], 2);
+    assert_eq!(saved["remaining"], 0);
     let after_automatic = p.edits.clone();
     assert_eq!(
         after_automatic
@@ -2874,7 +2885,7 @@ fn migration_start_saves_unchanged_content_even_when_its_position_moved() {
     assert_eq!(
         f.project().edits,
         after_automatic,
-        "closing review must keep automatic migrations"
+        "reopening must keep explicitly saved migrations"
     );
     assert!(
         p.edits

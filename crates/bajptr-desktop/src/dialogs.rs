@@ -1786,34 +1786,33 @@ impl Desktop {
             let repair = state == "repair";
             let mut open = true;
             let mut close = false;
-            window(if repair {"重建初始底稿"} else if first {"设置初始底稿"} else {"更新初始底稿"},ctx,540.)
+            window(if repair {"重建初始底稿"} else if first {"设置初始底稿"} else {"更新初始底稿"},ctx,460.)
                 .open(&mut open)
                 .show(ctx,|ui| {
-                    ui.label(match state.as_str() {
-                        "missing" => "还没有初始底稿。将当前游戏文本保存为初始底稿？",
-                        "changed" => "当前游戏资源与初始底稿不同。将当前文本设为新的初始底稿？",
-                        "repair" => "已找到与原底稿目录记录一致、并通过完整性校验的数据库。使用它重建初始底稿？",
-                        _ => "检测到游戏资源版本更新。将当前游戏文本保存为新版初始底稿？",
-                    });
-                    ui.add_space(8.);
-                    if repair {
-                        ui.add(egui::Label::new(format!("重建来源：{}",text(&candidate,"source"))).wrap());
-                        ui.label("新底稿校验成功后才替换目录；损坏底稿完整保留在旁边，游戏文件、词表和修改记录保持不变。");
+                    let (label, value) = if repair {
+                        ("恢复来源", text(&candidate, "source"))
                     } else {
-                        ui.colored_label(MUTED,format!("当前资源：{}",text(&candidate,"game_version")));
+                        ("游戏资源", text(&candidate, "game_version"))
+                    };
+                    if !value.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(MUTED, label);
+                            ui.strong(value);
+                        });
                         ui.add_space(8.);
-                        ui.label("会包含当前已安装的汉化或其他修改。请先退出游戏，并确认这是要作为替换起点的文本。");
                     }
-                    if !first && !repair {
-                        ui.colored_label(MUTED,"新底稿校验成功后才移出旧底稿；词表和修改记录会保留。");
-                    }
+                    ui.label(if repair {
+                        "使用已校验的资源重建，保留原底稿副本。"
+                    } else {
+                        "底稿将记录当前游戏文字，包括已安装的汉化。"
+                    });
                     ui.add_space(14.);
                     ui.horizontal(|ui| {
                         if primary(ui,!self.write_busy(),if repair {"重建底稿"} else if first {"设为初始底稿"} else {"更新底稿"}).clicked() {
                             self.submit(if repair {"baseline_rebuild_commit"} else {"baseline_commit"},json!({"token":candidate["token"]}),"正在保存并校验初始底稿…");
                             close = true;
                         }
-                        if ui.button(if first {"暂不设置"} else {"暂不更新"}).clicked() { close = true; }
+                        if ui.button(if first {"暂不设置"} else if repair {"暂不重建"} else {"暂不更新"}).clicked() { close = true; }
                     });
                 });
             if !open || close {

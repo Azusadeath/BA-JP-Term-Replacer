@@ -158,11 +158,13 @@ impl Icon {
             "重做" => Self::Redo,
             "恢复备份" => Self::Import,
             "导出" | "导出底稿文本" | "导出日志" => Self::Export,
-            "预览并应用" | "预览替换" | "预览选中" => Self::Preview,
+            "预览并应用" | "预览替换" | "预览选中" | "预览游戏变更" => {
+                Self::Preview
+            }
             "应用到游戏" => Self::Apply,
             "保存" => Self::Save,
             "填入词条" => Self::Insert,
-            "确定" => Self::Confirm,
+            "确定" | "采用建议" | "采用所选" => Self::Confirm,
             "填回原文" => Self::Restore,
             "整理批量修改" => Self::Merge,
             "从本批移除此段" => Self::MoveOut,
@@ -172,9 +174,8 @@ impl Icon {
             "选择文件夹" | "打开输出目录" | "打开底稿位置" | "打开数据目录" | "打开备份位置" => {
                 Self::Folder
             }
-            "检查底稿" | "刷新" | "查看最新版本" | "重试" | "继续准备" | "尝试重建" => {
-                Self::Refresh
-            }
+            "更新底稿" | "重建底稿" | "检查底稿" | "刷新" | "查看最新版本" | "重试"
+            | "继续准备" | "尝试重建" => Self::Refresh,
             "查找" => Self::Search,
             "查看日志" | "文本表详情" | "关于 BA-JPTR" | "使用说明" => Self::Info,
             "取消任务" => Self::Close,
@@ -182,8 +183,7 @@ impl Icon {
             "恢复底稿" | "恢复初始底稿" | "恢复" => Self::Restore,
             "工具" => Self::Tools,
             _ if label.starts_with("单条修改") => Self::Text,
-            _ if label.starts_with("保存已确认") => Self::Save,
-            _ if label.starts_with("确认本组") => Self::Confirm,
+            _ if label.starts_with("保存 ") && label.ends_with(" 段迁移") => Self::Save,
             _ => return None,
         })
     }

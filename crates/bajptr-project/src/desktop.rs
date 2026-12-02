@@ -62,7 +62,9 @@ impl EditSnapshot {
         self.entries
             .iter()
             .filter(|edit| edit.game.as_ref() == self.game && !self.active(edit))
-            .count()
+            .map(|edit| (&edit.version, &edit.table, &edit.row_id, edit.slot))
+            .collect::<std::collections::HashSet<_>>()
+            .len()
     }
     pub fn has_active(&self) -> bool {
         self.entries
@@ -725,7 +727,6 @@ impl Project {
                 | "baseline"
                 | "migration_find"
                 | "migration_preview"
-                | "migration_start"
                 | "migration_commit"
                 | "restore"
                 | "export_text"
@@ -1231,9 +1232,12 @@ impl Project {
                     .as_str()
                     .map(str::to_string);
                 self.application = service::status(&self.game, &self.data, &self.config()?)?;
-                let key = model::game_key(&self.game)?;
+                let migration_count = self
+                    .edit_snapshot(model::game_key(&self.game)?)
+                    .inactive_count();
                 Ok(
-                    json!({"connected":status["state"] == "ready","application":self.application,"baseline_status":status,"migration_count":self.edits.iter().filter(|e|e.game.as_ref() ==key && self.version.as_ref().is_some_and(|v|v!=e.version.as_ref())).count()}),
+                    json!({"connected":status["state"] == "ready","application":self.application,
+                    "baseline_status":status,"migration_count":migration_count}),
                 )
             }
             "baseline_commit" => {
@@ -1271,7 +1275,7 @@ impl Project {
                 self.application = "底稿已保存，请重新预览".into();
                 baseline::info(&original)
             }
-            "migration_preview" | "migration_start" => {
+            "migration_preview" => {
                 self.require(p.get("revision"))?;
                 let version = self.current_version(control)?;
                 let game = model::game_key(&self.game)?;
@@ -1312,46 +1316,60 @@ impl Project {
                     return Err(invalid("底稿已变化，请重新检查后核对迁移。"));
                 }
                 let rules = self.compiled_rules()?;
-                let items = migration::plan_candidates(
+                let mut items = migration::plan_candidates(
                     &source, &game, &version, &located, &rules, control,
                 )?;
                 let automatic = migration::automatic_choices(&items);
-                let draft = json!({"nonce":nonce(),"revision":self.revision,"token":status["token"],"game":game,"version":version,"items":items,"automatic":automatic});
+                let progress = &p["progress"];
+                if progress["game"] == game
+                    && progress["version"] == version
+                    && let Some(saved) = progress["resume"].as_object()
+                {
+                    let requested: Vec<_> = items
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, item)| {
+                            let key = json!([item.group_key, item.row_id, item.slot]).to_string();
+                            let row: TextRow =
+                                serde_json::from_value(saved.get(&key)?.clone()).ok()?;
+                            (!item.candidates.iter().any(|c| c.row == row)).then_some((index, row))
+                        })
+                        .collect();
+                    let occupied: std::collections::HashSet<_> = source
+                        .iter()
+                        .filter(|edit| {
+                            edit.game.as_ref() == game && edit.version.as_ref() == version
+                        })
+                        .map(|edit| (edit.table.as_ref(), &edit.row_id, edit.slot))
+                        .collect();
+                    let (indices, rows): (Vec<_>, Vec<_>) = requested
+                        .into_iter()
+                        .filter(|(_, row)| !occupied.contains(&(row.0.as_str(), &row.1, row.2)))
+                        .unzip();
+                    if !rows.is_empty() {
+                        let targets = self.engine.migration_locations(
+                            &self.game,
+                            &self.data.join("backup"),
+                            &rows,
+                            control,
+                        )?;
+                        for (index, candidate) in indices.into_iter().zip(targets) {
+                            if let Some(candidate) = candidate {
+                                let item = &mut items[index];
+                                let layers: Vec<_> =
+                                    item.indices.iter().map(|&i| &source[i]).collect();
+                                item.add_candidate(candidate, &layers, &rules)?;
+                            }
+                        }
+                    }
+                }
+                let draft = json!({
+                    "nonce":nonce(), "revision":self.revision, "token":status["token"],
+                    "game":game, "version":version, "items":items, "automatic":automatic
+                });
                 control.check()?;
                 self.migration_draft = draft.clone();
-                if action == "migration_preview" {
-                    return Ok(draft);
-                }
-                let review = if automatic.is_empty() {
-                    items
-                } else {
-                    let projected = migration::apply_choices(
-                        &source,
-                        &items,
-                        &automatic,
-                        &game,
-                        (&version, None),
-                        &rules,
-                    )?;
-                    migration::plan_candidates(
-                        &projected, &game, &version, &located, &rules, control,
-                    )?
-                };
-                // Prepare the follow-up review before entering the uncancellable commit.
-                control.check()?;
-                let mut backup = Value::Null;
-                if !automatic.is_empty() {
-                    backup=self.dispatch("migration_commit",&json!({"nonce":draft["nonce"],"revision":self.revision,"choices":automatic}),&control.uncancellable())?["backup"].clone();
-                }
-                let unavailable = review
-                    .iter()
-                    .filter(|item| item.candidates.is_empty())
-                    .count();
-                let draft = json!({"nonce":nonce(),"revision":self.revision,"token":status["token"],"game":game,"version":version,"items":review});
-                self.migration_draft = draft.clone();
-                Ok(
-                    json!({"state":self.state()?,"plan":draft,"automatic_count":automatic.len(),"unavailable_count":unavailable,"backup":backup}),
-                )
+                Ok(draft)
             }
             "migration_find" => {
                 self.require(p.get("revision"))?;
@@ -1380,9 +1398,16 @@ impl Project {
                 if before["state"] != "ready" || before["token"] != token {
                     return Err(invalid("底稿或游戏资源已变化，请重新核对迁移。"));
                 }
-                let (found, _) =
-                    self.engine
-                        .scan(&self.game, &root, text(p, "keyword")?, "", 30, 0, control)?;
+                let offset = p["offset"].as_u64().unwrap_or(0) as usize;
+                let (found, _) = self.engine.scan(
+                    &self.game,
+                    &root,
+                    text(p, "keyword")?,
+                    p["table"].as_str().unwrap_or(""),
+                    30,
+                    offset,
+                    control,
+                )?;
                 let rows: Vec<TextRow> = serde_json::from_value(found["rows"].clone())?;
                 let candidates = self
                     .engine
@@ -1408,9 +1433,7 @@ impl Project {
                         occupied += 1;
                         continue;
                     }
-                    if item.candidates.len() >= 100
-                        || item.candidates.iter().any(|c| c.row == candidate.row)
-                    {
+                    if item.candidates.iter().any(|c| c.row == candidate.row) {
                         continue;
                     }
                     item.add_candidate(candidate, &layers, &rules)?;
@@ -1420,7 +1443,7 @@ impl Project {
                 let item = serde_json::to_value(item)?;
                 self.migration_draft["items"][at] = item.clone();
                 Ok(
-                    json!({"nonce":self.migration_draft["nonce"],"item":at,"value":item,"total":found["total"],"added":added,"occupied":occupied}),
+                    json!({"nonce":self.migration_draft["nonce"],"item":at,"value":item,"total":found["total"],"added":added,"occupied":occupied,"offset":offset}),
                 )
             }
             "migration_commit" => {
@@ -1450,6 +1473,7 @@ impl Project {
                 self.store.check("text-edits.json")?;
                 let bytes = fs::read(self.store.root.join("text-edits.json"))?;
                 let digest = storage::digest(&bytes);
+                let remaining = items.len().saturating_sub(choices.len());
                 let edits = migration::apply_choices(
                     &self.edits,
                     &items,
@@ -1458,7 +1482,6 @@ impl Project {
                     (text(&draft, "version")?, Some(&digest)),
                     &rules,
                 )?;
-                let remaining = migration::remaining_items(items, &choices, self.edits.len());
                 control.check()?;
                 let commit = control.uncancellable();
                 let snapshot = crate::backup::Snapshot {
@@ -1475,12 +1498,9 @@ impl Project {
                     .join("text-edits.json");
                 self.commit_controlled(Document::Edits(edits.into()), true, &commit)?;
                 self.prune_migration_snapshots(&digest, &commit);
-                let plan = json!({
-                    "nonce":nonce(),"revision":self.revision,"token":draft["token"],
-                    "game":draft["game"],"version":draft["version"],"items":remaining
-                });
-                self.migration_draft = plan.clone();
-                Ok(json!({"state":self.state()?,"count":choices.len(),"backup":backup,"plan":plan}))
+                Ok(
+                    json!({"state":self.state()?,"count":choices.len(),"remaining":remaining,"backup":backup}),
+                )
             }
             "sources" => self.synchronize_sources(control),
             "scope_sources" => self.engine.scope_sources(
