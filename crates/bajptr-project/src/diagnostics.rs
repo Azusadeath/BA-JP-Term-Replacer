@@ -18,6 +18,8 @@ pub fn user_message(action: &str, error: &Error) -> String {
         "combined_remove" => "移除替换",
         "combined_open" => "读取替换范围",
         "migration_preview" => "准备迁移方案",
+        "migration_gaps" => "核对新版匹配文本",
+        "repair_locations" => "核对修改位置",
         "migration_find" => "查找新版文本",
         "migration_commit" => "保存迁移",
         "promotion_missing_preview" => "预览遗漏文本",

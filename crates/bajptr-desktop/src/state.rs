@@ -576,6 +576,8 @@ pub struct BatchForm {
     pub new: String,
     pub nonce: String,
     pub changes: Vec<Value>,
+    pub whole_tables: Vec<String>,
+    pub whole_table: bool,
     pub error: String,
 }
 #[derive(Default)]
@@ -897,6 +899,8 @@ mod tests {
             new: "爆炸".into(),
             nonce: String::new(),
             changes: vec![],
+            whole_tables: Vec::new(),
+            whole_table: false,
             error: String::new(),
         };
         let draft = json!({"indices":[0,2],"old":"攻击","new":"爆炸"});

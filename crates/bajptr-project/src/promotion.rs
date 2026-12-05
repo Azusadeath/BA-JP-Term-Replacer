@@ -135,7 +135,7 @@ pub struct Relocation {
     pub reason: String,
 }
 
-fn relocate(
+pub(crate) fn relocate(
     con: &rusqlite::Connection,
     edits: &[Edit],
     game: &str,
@@ -291,6 +291,17 @@ fn extend_scope(rules: &[Rule], old: &str, new: &str, table: &str) -> Result<Vec
     model::normalize(rules)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Scope<'a> {
+    All,
+    Batch {
+        old: &'a str,
+        new: &'a str,
+        tables: &'a BTreeSet<String>,
+    },
+    Migration,
+}
+
 pub fn plan(
     con: &rusqlite::Connection,
     rules: &[Rule],
@@ -299,9 +310,24 @@ pub fn plan(
     version: &str,
     control: &Control<'_>,
 ) -> Result<Plan> {
+    plan_for(con, rules, edits, (game, version), Scope::All, control)
+}
+
+pub(crate) fn plan_for(
+    con: &rusqlite::Connection,
+    rules: &[Rule],
+    edits: &[Edit],
+    (game, version): (&str, &str),
+    scope: Scope<'_>,
+    control: &Control<'_>,
+) -> Result<Plan> {
     model::validate_edits(edits)?;
     let tables = database::tables(con, &database::default_tables())?;
-    let (located, relocations) = relocate(con, edits, game, version, &tables, control)?;
+    let (located, relocations) = if matches!(scope, Scope::All) {
+        relocate(con, edits, game, version, &tables, control)?
+    } else {
+        (edits.to_vec(), vec![])
+    };
     let edits = located.as_slice();
     let single_addresses = edits
         .iter()
@@ -335,6 +361,25 @@ pub fn plan(
         relocations: vec![],
     };
     for ((table, old, new), members) in groups {
+        match scope {
+            Scope::Batch {
+                old: wanted_old,
+                new: wanted_new,
+                tables,
+            } if old != wanted_old || new != wanted_new || !tables.contains(table.as_ref()) => {
+                continue;
+            }
+            Scope::Migration
+                if !members.iter().any(|edit| {
+                    edit.batch_operation
+                        .as_ref()
+                        .is_some_and(|op| op.previous_scope.is_some())
+                }) =>
+            {
+                continue;
+            }
+            _ => {}
+        }
         control.log(&format!(
             "核对批量范围：{} · {old} → {new}",
             model::title(&table)
@@ -352,6 +397,35 @@ pub fn plan(
             previous_scopes: BTreeSet::new(),
             missing_rows: Vec::new(),
         };
+        if matches!(scope, Scope::Migration) {
+            if old == new || !tables.iter().any(|name| name == table.as_ref()) {
+                continue;
+            }
+            item.previous_scopes = members
+                .iter()
+                .filter_map(|edit| edit.batch_operation.as_ref()?.previous_scope.clone())
+                .collect();
+            let rules = Rules::new(result.rules.clone())?;
+            let mut current = TableEvaluator::new(&table, &rules, &result.edits, game, version);
+            database::visit_table_with_text_slots(
+                con,
+                &table,
+                members.iter().map(|edit| edit.slot),
+                control,
+                |row| {
+                    if !current.edits.contains_key(&(&row.1, row.2))
+                        && current.apply(&row)?.contains(&old)
+                    {
+                        item.missing_rows.push(row);
+                    }
+                    Ok(())
+                },
+            )?;
+            if !item.missing_rows.is_empty() {
+                result.items.push(item);
+            }
+            continue;
+        }
         if old == new {
             item.reason = "替换前后文字相同，无需转换。".into();
         } else if !tables.iter().any(|name| name == table.as_ref()) {
@@ -397,7 +471,7 @@ pub fn plan(
         }])?;
         let mut before = TableEvaluator::new(&table, &before_rules, &result.edits, game, version);
         let mut after = TableEvaluator::new(&table, &after_rules, &next_edits, game, version);
-        let mut scope = TableEvaluator::new(&table, &scope_rule, &[], game, version);
+        let mut scope_evaluator = TableEvaluator::new(&table, &scope_rule, &[], game, version);
         let addresses = members
             .iter()
             .map(|edit| ((edit.row_id.clone(), edit.slot), *edit))
@@ -412,7 +486,7 @@ pub fn plan(
         let slots = members.iter().map(|edit| edit.slot);
         database::visit_table_with_text_slots(con, &table, slots, control, |row| {
             let member = addresses.get(&(row.1.clone(), row.2));
-            let expected = scope.apply(&row)? != row.3.as_str();
+            let expected = scope_evaluator.apply(&row)? != row.3.as_str();
             if expected && member.is_none() {
                 missing_rows.push(row.clone());
             }
@@ -559,6 +633,7 @@ impl Item {
         previous: &[Vec<PreviousMatch>],
         mut current: TableEvaluator<'_>,
         reviewed: &BTreeSet<String>,
+        new_only: bool,
         control: &Control<'_>,
     ) -> Result<()> {
         self.attention = 0;
@@ -569,7 +644,8 @@ impl Item {
             control.check()?;
             let all =
                 |kind| !previous.is_empty() && previous.iter().all(|source| source[index] == kind);
-            if all(PreviousMatch::Unselected)
+            if (new_only && !all(PreviousMatch::Absent))
+                || all(PreviousMatch::Unselected)
                 || (!reviewed.is_empty()
                     && reviewed.contains(&review_key(&self.old, &self.new, &row)))
                 || current.edits.contains_key(&(&row.1, row.2))

@@ -716,8 +716,11 @@ impl Project {
                 | "combined_save"
                 | "combined_remove"
                 | "promotion_preview"
+                | "repair_locations"
+                | "migration_gaps"
                 | "promotion_start"
                 | "promotion_mark_reviewed"
+                | "migration_gaps_keep"
                 | "promotion_commit"
                 | "promotion_missing_preview"
                 | "batch_save"
@@ -886,6 +889,77 @@ impl Project {
                 self.promotion_review = review;
                 Ok(result)
             }
+            "repair_locations" => {
+                self.require(p.get("revision"))?;
+                let version = self.current_version(control)?;
+                let game = model::game_key(&self.game)?;
+                let before = self.engine.baseline_status(
+                    &self.game,
+                    &self.data.join("backup"),
+                    &self.data,
+                    control,
+                )?;
+                if before["state"] != "ready" {
+                    return Err(invalid("请先确认初始底稿。"));
+                }
+                let (edits, relocations) = self.engine.repair_locations(
+                    &self.game,
+                    &self.data,
+                    &self.config()?,
+                    control,
+                )?;
+                let moved = relocations.iter().filter(|item| item.moved).count();
+                let mut result = if moved == 0 {
+                    json!({"state":self.state()?,"relocated":0})
+                } else {
+                    let nonce = nonce();
+                    self.promotion_draft = json!({"nonce":nonce,"revision":self.revision,
+                        "game":game,"version":version,"token":before["token"],
+                        "rules":self.rules,"edits":edits,"count":0,"relocated":moved});
+                    self.dispatch("promotion_commit", &json!({"nonce":nonce}), control)?
+                };
+                result["relocations"] = json!(relocations);
+                Ok(result)
+            }
+            "migration_gaps" => {
+                self.require(p.get("revision"))?;
+                let version = self.current_version(control)?;
+                let game = model::game_key(&self.game)?;
+                let before = self.engine.baseline_status(
+                    &self.game,
+                    &self.data.join("backup"),
+                    &self.data,
+                    control,
+                )?;
+                let plan = self.engine.promotion_plan(
+                    &self.game,
+                    &self.data,
+                    &self.config()?,
+                    promotion::Scope::Migration,
+                    control,
+                )?;
+                let after = self.engine.baseline_status(
+                    &self.game,
+                    &self.data.join("backup"),
+                    &self.data,
+                    control,
+                )?;
+                if after["state"] != "ready" || before["token"] != after["token"] {
+                    return Err(invalid("底稿已变化，请重新检查。"));
+                }
+                let mut rows = Vec::new();
+                let mut items = Vec::new();
+                for item in plan.items.into_iter().filter(|item| item.attention > 0) {
+                    let mut summary = serde_json::to_value(&item)?;
+                    summary["review_item"] = json!(rows.len());
+                    rows.push(json!({"rows":item.missing_rows,"old":item.old,"new":item.new,"label":item.label}));
+                    items.push(summary);
+                }
+                let nonce = nonce();
+                self.promotion_review = json!({"nonce":nonce,"game":game,"version":version,
+                    "revision":self.revision,"token":after["token"],"items":rows});
+                Ok(json!({"review_nonce":nonce,"items":items,"version":version}))
+            }
             "promotion_preview" => {
                 self.require(p.get("revision"))?;
                 self.promotion_draft = Value::Null;
@@ -896,9 +970,13 @@ impl Project {
                     control,
                 )?;
                 let version = self.current_version(control)?;
-                let plan =
-                    self.engine
-                        .promotion_plan(&self.game, &self.data, &self.config()?, control)?;
+                let plan = self.engine.promotion_plan(
+                    &self.game,
+                    &self.data,
+                    &self.config()?,
+                    promotion::Scope::All,
+                    control,
+                )?;
                 let current = self.engine.baseline_status(
                     &self.game,
                     &self.data.join("backup"),
@@ -924,9 +1002,14 @@ impl Project {
                     json!({"nonce":nonce,"items":plan.items,"count":count,"relocated":plan.relocated,"relocations":plan.relocations}),
                 )
             }
-            "promotion_mark_reviewed" => {
+            "promotion_mark_reviewed" | "migration_gaps_keep" => {
                 self.require(p.get("revision"))?;
-                let draft = &self.promotion_draft;
+                let is_migration = action == "migration_gaps_keep";
+                let draft = if is_migration {
+                    &self.promotion_review
+                } else {
+                    &self.promotion_draft
+                };
                 if !p["nonce"].is_string()
                     || draft["nonce"] != p["nonce"]
                     || draft["version"] != p["version"]
@@ -956,7 +1039,15 @@ impl Project {
                 let _lock = storage::Lock::acquire(&path)?;
                 let mut reviewed = promotion::read_review(&path)?;
                 let before = reviewed.len();
-                for item in draft["review"]["items"].as_array().unwrap() {
+                let items = if is_migration {
+                    &draft["items"]
+                } else {
+                    &draft["review"]["items"]
+                };
+                for item in items
+                    .as_array()
+                    .ok_or_else(|| invalid("核对结果已失效。"))?
+                {
                     let old = text(item, "old")?;
                     let new = text(item, "new")?;
                     for row in serde_json::from_value::<Vec<TextRow>>(item["rows"].clone())? {
@@ -1232,12 +1323,20 @@ impl Project {
                     .as_str()
                     .map(str::to_string);
                 self.application = service::status(&self.game, &self.data, &self.config()?)?;
-                let migration_count = self
-                    .edit_snapshot(model::game_key(&self.game)?)
-                    .inactive_count();
+                let game_key = model::game_key(&self.game)?;
+                let snapshot = self.edit_snapshot(game_key.clone());
+                let migration_count = snapshot.inactive_count();
+                let migrated_batch = self.edits.iter().any(|edit| {
+                    edit.game.as_ref() == game_key
+                        && self.version.as_deref() == Some(edit.version.as_ref())
+                        && edit
+                            .batch_operation
+                            .as_ref()
+                            .is_some_and(|op| op.previous_scope.is_some())
+                });
                 Ok(
                     json!({"connected":status["state"] == "ready","application":self.application,
-                    "baseline_status":status,"migration_count":migration_count}),
+                    "baseline_status":status,"migration_count":migration_count,"active_edits":snapshot.has_active(),"migrated_batch":migrated_batch}),
                 )
             }
             "baseline_commit" => {
@@ -1805,7 +1904,7 @@ impl Project {
                         || review["revision"] != self.revision
                         || review["game"] != model::game_key(&self.game)?
                     {
-                        return Err(invalid("整理结果已失效，请重新整理批量修改。"));
+                        return Err(invalid("核对结果已失效，请重新检查底稿。"));
                     }
                     let status = self.engine.baseline_status(
                         &self.game,
@@ -1814,7 +1913,7 @@ impl Project {
                         control,
                     )?;
                     if status["state"] != "ready" || status["token"] != review["token"] {
-                        return Err(invalid("底稿或游戏资源已变化，请重新整理批量修改。"));
+                        return Err(invalid("底稿或游戏资源已变化，请重新检查底稿。"));
                     }
                     baseline_token = status["token"].clone();
                     review_item = review["items"][index(p, "item")?].clone();
@@ -1963,7 +2062,7 @@ impl Project {
                 }
                 if is_supplement && changes.is_empty() {
                     self.batch_draft = Value::Null;
-                    return Err(invalid("已没有可补改的文本，请重新整理。"));
+                    return Err(invalid("已没有可补改的文本，请重新检查底稿。"));
                 }
                 let mut edits = model::update_edits(&self.edits, updates)?;
                 if !is_supplement {
@@ -1979,9 +2078,61 @@ impl Project {
                         }
                     }
                 }
+                let mut whole_tables = Vec::new();
+                let mut whole = Value::Null;
+                if !is_supplement && !changes.is_empty() {
+                    let tables = indices
+                        .iter()
+                        .map(|&i| rows[i].0.clone())
+                        .collect::<BTreeSet<_>>();
+                    self.store.check("rules.tsv")?;
+                    self.store.check("text-edits.json")?;
+                    let before = self.engine.baseline_status(
+                        &self.game,
+                        &self.data.join("backup"),
+                        &self.data,
+                        control,
+                    )?;
+                    let config = Config::new(self.rules.clone(), edits.clone());
+                    match self.engine.promotion_plan(
+                        &self.game,
+                        &self.data,
+                        &config,
+                        promotion::Scope::Batch {
+                            old,
+                            new,
+                            tables: &tables,
+                        },
+                        control,
+                    ) {
+                        Ok(plan) => {
+                            whole_tables = plan
+                                .items
+                                .iter()
+                                .filter(|item| item.reason.is_empty())
+                                .map(|item| item.label.clone())
+                                .collect();
+                            if !whole_tables.is_empty() {
+                                let after = self.engine.baseline_status(
+                                    &self.game,
+                                    &self.data.join("backup"),
+                                    &self.data,
+                                    control,
+                                )?;
+                                if after["state"] != "ready" || before["token"] != after["token"] {
+                                    return Err(invalid("底稿已变化，请重新预览。"));
+                                }
+                                baseline_token = after["token"].clone();
+                                whole = json!({"rules":plan.rules,"edits":plan.edits});
+                            }
+                        }
+                        Err(crate::Error::Cancelled) => return Err(crate::Error::Cancelled),
+                        Err(error) => control.warn(&format!("无法核对整表范围：{error}"))?,
+                    }
+                }
                 let nonce = nonce();
-                self.batch_draft =
-                    json!({"nonce":nonce,"edits":edits,"revision":self.revision,"version":version});
+                self.batch_draft = json!({"nonce":nonce,"edits":edits,"revision":self.revision,"version":version,
+                        "whole":whole,"baseline_token":baseline_token});
                 if is_supplement {
                     self.batch_draft["baseline_token"] = baseline_token;
                     return Ok(
@@ -1989,7 +2140,8 @@ impl Project {
                     );
                 }
                 Ok(
-                    json!({"nonce":nonce,"changes":changes,"draft":{"indices":indices,"old":old,"new":new,"group_id":group_id}}),
+                    json!({"nonce":nonce,"changes":changes,"whole_tables":whole_tables,
+                        "draft":{"indices":indices,"old":old,"new":new,"group_id":group_id}}),
                 )
             }
             "batch_save" => {
@@ -2007,11 +2159,22 @@ impl Project {
                         control,
                     )?;
                     if status["state"] != "ready" || status["token"] != draft["baseline_token"] {
-                        return Err(invalid("底稿或游戏资源已变化，请重新整理批量修改。"));
+                        return Err(invalid("底稿或游戏资源已变化，请重新检查底稿。"));
                     }
                 }
                 let game = model::game_key(&self.game)?;
-                let mut edits: Vec<Edit> = serde_json::from_value(draft["edits"].clone())?;
+                let use_whole = p["whole_table"] == true;
+                let whole = &draft["whole"];
+                if use_whole && !whole.is_object() {
+                    return Err(invalid("整表范围无法转换，请重新预览。"));
+                }
+                self.store.check("rules.tsv")?;
+                self.store.check("text-edits.json")?;
+                let mut edits: Vec<Edit> = serde_json::from_value(if use_whole {
+                    whole["edits"].clone()
+                } else {
+                    draft["edits"].clone()
+                })?;
                 let pending: Vec<_> = edits
                     .iter()
                     .enumerate()
@@ -2044,7 +2207,12 @@ impl Project {
                         edits[i].anchor = entry.and_then(|entry| entry.anchor);
                     }
                 }
-                self.commit(Document::Edits(edits.into()), true)?;
+                if use_whole {
+                    let rules = serde_json::from_value(whole["rules"].clone())?;
+                    self.commit(Document::Replacements(rules, edits.into()), true)?;
+                } else {
+                    self.commit(Document::Edits(edits.into()), true)?;
+                }
                 self.state()
             }
             "remove_batch_member" => {

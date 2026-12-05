@@ -217,13 +217,7 @@ impl Desktop {
             {
                 self.show_edits = true;
             }
-            let can_promote = can_edit && self.connected && self.sources_ready
-                && !self.path_dirty && self.busy.is_none()
-                && self.has_active_edits();
-            if ui.add_enabled(can_promote,ToolButton::new("整理批量修改"))
-                .clicked() {
-                self.submit("promotion_start",json!({"revision":self.revision()}),"正在核对并整理批量修改…");
-            }
+
         });
         ui.add_space(6.);
         egui::Panel::bottom("replace-actions")
@@ -250,39 +244,6 @@ impl Desktop {
                     });
                 });
             });
-        let retained = slice(&self.promotion_result, "items");
-        if !retained.is_empty() {
-            let attention: u64 = retained.iter().map(|item| count(item, "attention")).sum();
-            let retained_count = retained.len();
-            let direct = retained_count == 1 && attention > 0;
-            let item = retained[0]["review_item"].clone();
-            let ready = can_edit
-                && self.connected
-                && self.sources_ready
-                && !self.path_dirty
-                && self.busy.is_none();
-            ui.horizontal_wrapped(|ui| {
-                if attention > 0 {
-                    ui.colored_label(ORANGE, format!("新版有 {attention} 段匹配文本可供核对。"));
-                } else {
-                    ui.colored_label(MUTED, format!("保留 {retained_count} 个指定范围。"));
-                }
-                let label = if direct {
-                    "查看遗漏并补改…"
-                } else {
-                    "查看整理结果…"
-                };
-                if ui.add_enabled(ready, egui::Button::new(label)).clicked() {
-                    self.promotion_error.clear();
-                    if direct {
-                        self.preview_promotion_missing(item);
-                    } else {
-                        self.show_promotion_result = true;
-                    }
-                }
-            });
-            ui.add_space(6.);
-        }
         let width = ui.available_width() - 12.;
         let widths = [(width - 350.) * 0.5, (width - 350.) * 0.5, 110., 240.];
         table_header(ui, &["原文字", "替换为", "匹配方式", "生效范围"], &widths);
@@ -668,7 +629,7 @@ impl Desktop {
                                     self.open_text(*self.selection.rows.first().unwrap());
                                 }
                                 if secondary(ui, self.connected && self.busy.is_none(), "替换选中文本").clicked() {
-                                    self.batch_form = Some(BatchForm { group_id: String::new(), indices: self.selection.rows.iter().copied().collect(), old: text(&self.search, "keyword"), new: String::new(), nonce: String::new(), changes: Vec::new(), error: String::new() });
+                                    self.batch_form = Some(BatchForm { group_id: String::new(), indices: self.selection.rows.iter().copied().collect(), old: text(&self.search, "keyword"), new: String::new(), nonce: String::new(), changes: Vec::new(), whole_tables: Vec::new(), whole_table: false, error: String::new() });
                                 }
                                 if selected == 1 {
                                     let row = &rows[*self.selection.rows.first().unwrap()];

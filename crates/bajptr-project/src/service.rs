@@ -672,11 +672,34 @@ impl Engine {
         }
         Ok((value, original.version))
     }
+    pub(crate) fn repair_locations(
+        &mut self,
+        game: &str,
+        data: &Path,
+        config: &Config,
+        control: &Control<'_>,
+    ) -> Result<(Vec<Edit>, Vec<promotion::Relocation>)> {
+        config.check_documents()?;
+        let original = self.baseline(game, &data.join("backup"), control)?;
+        self.open(&original, control)?;
+        let key = model::game_key(game)?;
+        let con = &self.session.database.as_ref().unwrap().con;
+        let tables = database::tables(con, &database::default_tables())?;
+        promotion::relocate(
+            con,
+            &config.edits,
+            &key,
+            &original.version,
+            &tables,
+            control,
+        )
+    }
     pub(crate) fn promotion_plan(
         &mut self,
         game: &str,
         data: &Path,
         config: &Config,
+        scope: promotion::Scope<'_>,
         control: &Control<'_>,
     ) -> Result<promotion::Plan> {
         config.check_documents()?;
@@ -684,14 +707,28 @@ impl Engine {
         self.open(&original, control)?;
         let live = region::locate(game)?;
         let game_key = storage::identity(&live.dir)?;
-        let mut plan = promotion::plan(
-            &self.session.database.as_ref().unwrap().con,
-            &config.rules,
-            &config.edits,
-            &game_key,
-            &original.version,
-            control,
-        )?;
+        let mut plan = if matches!(scope, promotion::Scope::All) {
+            promotion::plan(
+                &self.session.database.as_ref().unwrap().con,
+                &config.rules,
+                &config.edits,
+                &game_key,
+                &original.version,
+                control,
+            )?
+        } else {
+            promotion::plan_for(
+                &self.session.database.as_ref().unwrap().con,
+                &config.rules,
+                &config.edits,
+                (&game_key, &original.version),
+                scope,
+                control,
+            )?
+        };
+        if matches!(scope, promotion::Scope::Batch { .. }) {
+            return Ok(plan);
+        }
         let mut databases = HashMap::<String, Option<database::Database>>::new();
         let mut snapshots = HashMap::<String, Vec<Edit>>::new();
         let current: Vec<_> = plan
@@ -804,7 +841,13 @@ impl Engine {
             };
             let evaluator =
                 TableEvaluator::new(&item.table, &rules, &current, &game_key, &original.version);
-            item.retain_review_rows(&previous, evaluator, &reviewed, control)?;
+            item.retain_review_rows(
+                &previous,
+                evaluator,
+                &reviewed,
+                matches!(scope, promotion::Scope::Migration),
+                control,
+            )?;
         }
         Ok(plan)
     }

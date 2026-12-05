@@ -187,6 +187,45 @@ fn combined_fixture_with_batch_scope(whole_table: bool) -> (Fixture, Project) {
 }
 
 #[test]
+fn batch_save_can_explicitly_use_equivalent_whole_table_scope_without_expanding_partial_scope() {
+    for complete in [false, true] {
+        let f = Fixture::new();
+        fs::write(f.data.join(".gui/rules.tsv"), "").unwrap();
+        let mut p = f.ready_project();
+        let search = call(&mut p, "search", json!({"keyword":"任务"}));
+        let indices = if complete {
+            (0..search["rows"].as_array().unwrap().len()).collect::<Vec<_>>()
+        } else {
+            vec![0]
+        };
+        let draft = call(
+            &mut p,
+            "batch_preview",
+            json!({"search_nonce":search["nonce"],"indices":indices,"old":"任务","new":"委托"}),
+        );
+        assert_eq!(
+            !draft["whole_tables"].as_array().unwrap().is_empty(),
+            complete
+        );
+        assert!(p.edits.is_empty() && p.rules.is_empty());
+        let payload = json!({"nonce":draft["nonce"],"whole_table":true});
+        if complete {
+            call(&mut p, "batch_save", payload);
+            assert_eq!(p.rules.len(), 1);
+            assert!(p.edits.is_empty());
+            call(&mut p, "history", json!({"undo":true}));
+            assert!(p.rules.is_empty() && p.edits.is_empty());
+        } else {
+            assert!(p.dispatch("batch_save", &payload, &control()).is_err());
+            call(&mut p, "batch_save", json!({"nonce":draft["nonce"]}));
+            assert!(p.rules.is_empty());
+            assert_eq!(p.edits.len(), 1);
+        }
+        f.unchanged();
+    }
+}
+
+#[test]
 fn workspace_backup_rejects_protected_directories_without_touching_the_baseline() {
     let f = Fixture::new();
     let mut project = f.ready_project();
@@ -628,7 +667,7 @@ fn reviewed_batch_gaps_stay_hidden_after_reopening_and_new_gaps_still_show() {
 }
 
 #[test]
-fn promotion_only_prompts_for_new_matches_after_a_partial_batch_migrates() {
+fn migration_gap_review_only_offers_new_matches_after_a_partial_batch_migrates() {
     use bajptr_core::{
         codec, database,
         rules::{Evidence, Rules},
@@ -742,9 +781,8 @@ fn promotion_only_prompts_for_new_matches_after_a_partial_batch_migrates() {
     drop(p);
 
     let mut p = f.project();
-    let report = call(&mut p, "promotion_start", json!({}));
-    assert_eq!(report["count"], 0);
-    let item = &report["retained_items"][0];
+    let report = call(&mut p, "migration_gaps", json!({}));
+    let item = &report["items"][0];
     assert_eq!(item["missing"], 1);
     assert_eq!(item["attention"], 1);
     let preview = call(
@@ -755,10 +793,26 @@ fn promotion_only_prompts_for_new_matches_after_a_partial_batch_migrates() {
     assert_eq!(preview["changes"].as_array().unwrap().len(), 1);
     assert_eq!(preview["changes"][0]["before"], "新增的任务");
     call(&mut p, "batch_save", json!({"nonce":preview["nonce"]}));
-    let again = call(&mut p, "promotion_start", json!({}));
-    assert_eq!(again["count"], 0);
-    assert!(again["retained_items"].as_array().unwrap().is_empty());
+    let again = call(&mut p, "migration_gaps", json!({}));
+    assert!(again["items"].as_array().unwrap().is_empty());
     assert_eq!(p.edits.len(), 2);
+    call(&mut p, "history", json!({"undo":true}));
+    let review = call(&mut p, "migration_gaps", json!({}));
+    assert_eq!(review["items"][0]["attention"], 1);
+    let kept = call(
+        &mut p,
+        "migration_gaps_keep",
+        json!({"nonce":review["review_nonce"],"version":review["version"]}),
+    );
+    assert_eq!(kept["reviewed"], 1);
+    assert_eq!(p.edits.len(), 1);
+    let mut reopened = f.project();
+    assert!(
+        call(&mut reopened, "migration_gaps", json!({}))["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     f.unchanged();
 }
 
@@ -822,7 +876,7 @@ fn batch_promotion_preserves_results_backs_up_both_documents_and_undoes_together
 }
 
 #[test]
-fn promotion_relocates_a_single_edit_without_a_table_conversion_and_undoes_after_backup() {
+fn baseline_location_repair_preserves_rules_and_undoes_after_backup() {
     let (f, p) = combined_fixture();
     let rules = p.rules.clone();
     let mut correct = p.edits[0].clone();
@@ -853,7 +907,7 @@ fn promotion_relocates_a_single_edit_without_a_table_conversion_and_undoes_after
         .is_err()
     );
     assert_eq!(*p.edits, vec![stale.clone()]);
-    let saved = call(&mut p, "promotion_start", json!({}));
+    let saved = call(&mut p, "repair_locations", json!({}));
     assert_eq!(saved["count"], 0);
     assert_eq!(saved["relocated"], 1);
     assert_eq!(p.rules, rules);
@@ -862,7 +916,7 @@ fn promotion_relocates_a_single_edit_without_a_table_conversion_and_undoes_after
     assert_eq!(fs::read(backup.join("text-edits.json")).unwrap(), bytes);
     assert_eq!(*f.project().edits, vec![correct.clone()]);
     let revision = p.revision;
-    let repeated = call(&mut p, "promotion_start", json!({}));
+    let repeated = call(&mut p, "repair_locations", json!({}));
     assert_eq!(repeated["relocated"], 0);
     assert!(repeated["backup"].is_null());
     assert_eq!(p.revision, revision);

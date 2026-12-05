@@ -1287,7 +1287,7 @@ impl Desktop {
         let mut save = None;
         let ready = self.busy.is_none() && self.connected && self.healthy();
         let preview = self.promotion_missing.as_ref();
-        window("整理批量修改结果", ctx, 640.)
+        window("新版匹配文本", ctx, 640.)
             .open(&mut open)
             .show(ctx, |ui| {
                 if let Some(preview) = preview {
@@ -1310,7 +1310,7 @@ impl Desktop {
                         });
                     ui.horizontal(|ui| {
                         back = ui
-                            .add_enabled(ready, egui::Button::new("返回整理结果"))
+                            .add_enabled(ready, egui::Button::new("返回新版匹配"))
                             .clicked();
                         if primary(ui, ready && preview["nonce"].is_string(), "保存补改").clicked()
                         {
@@ -1318,7 +1318,7 @@ impl Desktop {
                         }
                     });
                 } else {
-                    ui.label("如果只想修改原来选中的文本，可以保留现有范围。");
+                    ui.label("新版新增了这些匹配文本。");
                     egui::ScrollArea::vertical()
                         .max_height(ctx.content_rect().height() * 0.52)
                         .show(ui, |ui| {
@@ -1329,7 +1329,7 @@ impl Desktop {
                                     text(item, "old"),
                                     text(item, "new")
                                 ));
-                                ui.label(text(item, "reason"));
+                                ui.colored_label(MUTED, format!("{} 段", count(item, "attention")));
                                 if count(item, "missing") > 0
                                     && ui
                                         .add_enabled(ready, egui::Button::new("预览补改…"))
@@ -1340,6 +1340,9 @@ impl Desktop {
                                 ui.separator();
                             }
                         });
+                    if secondary(ui, ready, "保留原范围").clicked() {
+                        back = true;
+                    }
                 }
                 if self.busy.is_some() {
                     ui.spinner();
@@ -1352,6 +1355,11 @@ impl Desktop {
             self.show_promotion_result = false;
             self.promotion_missing = None;
         } else if back {
+            if self.promotion_missing.is_none() {
+                self.submit("migration_gaps_keep", json!({"nonce":self.promotion_result["review_nonce"],
+                    "version":self.promotion_result["version"],"revision":self.revision()}),
+                    "正在保存原范围…");
+            }
             self.promotion_missing = None;
             self.promotion_error.clear();
         } else if let Some(item) = next {
@@ -1383,10 +1391,17 @@ impl Desktop {
                     let new=ui.add(egui::TextEdit::singleline(&mut form.new)
                         .font(egui::TextStyle::Body).desired_width(f32::INFINITY));
                     if old.changed() || new.changed() {
-                        form.nonce.clear();form.changes.clear();form.error.clear();
+                        form.nonce.clear();form.changes.clear();form.whole_tables.clear();
+                        form.whole_table=false;form.error.clear();
                     }
                     if ui.button("预览选中").clicked() {
                         self.submit("batch_preview",json!({"group_id":form.group_id,"indices":form.indices,"search_nonce":text(&self.search,"nonce"),"old":form.old,"new":form.new}),"正在预览选中文本…");
+                    }
+                    if !form.whole_tables.is_empty() {
+                        ui.checkbox(&mut form.whole_table, format!("整表范围（{}）", form.whole_tables.join("、")));
+                        if form.whole_table {
+                            ui.colored_label(MUTED, "这些表内的新增匹配文本也会随词条替换。");
+                        }
                     }
                     if !form.changes.is_empty() {
                         egui::ScrollArea::vertical().id_salt("batch-preview-changes")
@@ -1405,7 +1420,7 @@ impl Desktop {
                     if !form.error.is_empty() {ui.colored_label(RED,&form.error);}
                     ui.horizontal(|ui| {
                         if primary(ui,!form.nonce.is_empty() && !form.changes.is_empty(),"保存").clicked() {
-                            self.submit("batch_save",json!({"nonce":form.nonce}),"正在保存选中文本修改…");
+                            self.submit("batch_save",json!({"nonce":form.nonce,"whole_table":form.whole_table}),"正在保存修改…");
                         }
                     });
                 });

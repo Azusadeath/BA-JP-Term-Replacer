@@ -428,6 +428,8 @@ fn editors_omit_duplicate_cancel_buttons_and_escape_discards_drafts() {
                     new: "未保存的修改".into(),
                     nonce: String::new(),
                     changes: vec![],
+                    whole_tables: Vec::new(),
+                    whole_table: false,
                     error: String::new(),
                 })
             }
@@ -565,6 +567,8 @@ fn zero_change_and_short_editors_use_compact_windows() {
                     new: "行动力".into(),
                     nonce: String::new(),
                     changes: vec![],
+                    whole_tables: Vec::new(),
+                    whole_table: false,
                     error: String::new(),
                 })
             }

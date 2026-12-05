@@ -75,6 +75,8 @@ pub struct Desktop {
     pub migration_count: usize,
     pub migration_form: Option<MigrationForm>,
     migration_prompted: HashSet<String>,
+    location_check_pending: bool,
+    migration_gap_pending: bool,
     pub baseline_check: Value,
     pub baseline: Value,
     pub output_dir: PathBuf,
@@ -174,6 +176,8 @@ impl Desktop {
             migration_count: 0,
             migration_form: None,
             migration_prompted: HashSet::new(),
+            location_check_pending: false,
+            migration_gap_pending: false,
             baseline_check: Value::Null,
             baseline: Value::Null,
             output_dir: PathBuf::from("output"),
@@ -581,16 +585,6 @@ impl Desktop {
                 .clone()
         })
     }
-    pub(crate) fn has_active_edits(&self) -> bool {
-        self.edit_snapshot.as_ref().map_or_else(
-            || {
-                slice(&self.state, "edits")
-                    .iter()
-                    .any(|edit| edit["active"] == true)
-            },
-            EditSnapshot::has_active,
-        )
-    }
     pub fn open_text(&mut self, index: usize) {
         if !self.connected || self.busy.is_some() || self.modal() {
             return;
@@ -626,9 +620,28 @@ impl Desktop {
         }
     }
     fn open_migration_once(&mut self) {
+        if self.connected && std::mem::take(&mut self.location_check_pending) {
+            self.submit(
+                "repair_locations",
+                json!({"revision":self.revision()}),
+                "正在核对修改位置…",
+            );
+            return;
+        }
         let key = format!("{}:{}", self.game, text(&self.baseline, "version_id"));
-        if self.connected && self.migration_count > 0 && self.migration_prompted.insert(key) {
-            self.open_migration();
+        if !self.connected {
+            return;
+        }
+        if self.migration_count > 0 {
+            if self.migration_prompted.insert(key) {
+                self.open_migration();
+            }
+        } else if std::mem::take(&mut self.migration_gap_pending) {
+            self.submit(
+                "migration_gaps",
+                json!({"revision":self.revision()}),
+                "正在核对新版匹配文本…",
+            );
         }
     }
     pub(crate) fn retry_migration_after_check(&mut self) {
@@ -796,6 +809,9 @@ impl Desktop {
                     form.error = "已取消读取，请关闭后重新选择文本表。".into();
                 }
                 self.status = "已取消，保留上次结果。".into();
+                if action == "repair_locations" {
+                    self.open_migration_once();
+                }
                 continue;
             }
             if kind == "error" {
@@ -838,7 +854,7 @@ impl Desktop {
                             f.error = message.clone();
                         }
                     }
-                    "promotion_missing_preview" => {
+                    "promotion_missing_preview" | "migration_gaps_keep" => {
                         self.promotion_error = message.clone();
                     }
                     "batch_preview" | "batch_save" => {
@@ -860,8 +876,12 @@ impl Desktop {
                             form.error = message;
                         }
                     }
-                    "migration_preview" => {
+                    "migration_preview" | "migration_gaps" => {
                         self.error = Some(message);
+                    }
+                    "repair_locations" => {
+                        self.log(message, Some(crate::logging::Level::Warning));
+                        self.open_migration_once();
                     }
                     "remove_batch_member" => {
                         if let Some(form) = &mut self.batch_scope {
@@ -924,36 +944,12 @@ impl Desktop {
                     }
                     self.restore_context_status();
                 }
-                "promotion_start" => {
+                "repair_locations" => {
                     self.apply_worker_state(data["state"].clone(), edits);
-                    self.clear_promotion_result();
-                    self.promotion_result =
-                        json!({"review_nonce":data["review_nonce"],"items":data["retained_items"]});
-                    self.status = if count(&data, "relocated") > 0 {
-                        format!(
-                            "已重新定位 {} 段文本，整理 {} 个整表范围。",
-                            count(&data, "relocated"),
-                            count(&data, "count")
-                        )
-                    } else if count(&data, "count") > 0 {
-                        format!(
-                            "已整理 {} 个整表范围，另有 {} 个范围保留指定文本。",
-                            count(&data, "count"),
-                            count(&data, "retained")
-                        )
-                    } else {
-                        "没有可转换的整表范围，现有批量修改已保留。".into()
-                    };
-                    if slice(&data, "relocations")
-                        .iter()
-                        .any(|item| item["moved"] == false)
-                    {
-                        self.status.push_str("位置核对详情见日志。");
-                    }
                     for item in slice(&data, "relocations") {
                         self.log(
                             format!(
-                                "核对修改位置：{} · {}：{}",
+                                "{} · {}：{}",
                                 text(item, "label"),
                                 text(item, "original"),
                                 text(item, "reason")
@@ -961,24 +957,22 @@ impl Desktop {
                             None,
                         );
                     }
-                    if data["backup"].is_string() {
-                        self.log(
-                            format!("整理前的记录已备份：{}", text(&data, "backup")),
-                            None,
-                        );
-                    }
-                    for item in slice(&data, "retained_items") {
-                        self.log(
-                            format!(
-                                "保留批量修改：{} · {} → {}：{}",
-                                text(item, "label"),
-                                text(item, "old"),
-                                text(item, "new"),
-                                text(item, "reason")
-                            ),
-                            None,
-                        );
-                    }
+                    self.status = if count(&data, "relocated") > 0 {
+                        format!("已重新定位 {} 段。", count(&data, "relocated"))
+                    } else {
+                        "底稿已就绪。".into()
+                    };
+                    self.open_migration_once();
+                }
+                "migration_gaps_keep" => {
+                    self.clear_promotion_result();
+                    self.restore_context_status();
+                }
+                "migration_gaps" => {
+                    self.clear_promotion_result();
+                    self.promotion_result = data;
+                    self.show_promotion_result = !slice(&self.promotion_result, "items").is_empty();
+                    self.restore_context_status();
                 }
                 "combined_open" => {
                     self.combined_form = Some(CombinedForm::new(data));
@@ -1034,6 +1028,8 @@ impl Desktop {
                         "ready" => {
                             self.confirm_baseline = None;
                             self.migration_count = count(&data, "migration_count") as usize;
+                            self.location_check_pending = data["active_edits"] == true;
+                            self.migration_gap_pending = data["migrated_batch"] == true;
                             self.status = "底稿已就绪。".into();
                             if self.sources_ready {
                                 self.open_migration_once();
@@ -1142,6 +1138,13 @@ impl Desktop {
                         format!("迁移前的修改记录已备份：{}", text(&data, "backup")),
                         None,
                     );
+                    if self.migration_count == 0 {
+                        self.submit(
+                            "migration_gaps",
+                            json!({"revision":self.revision()}),
+                            "正在核对新版匹配文本…",
+                        );
+                    }
                 }
                 "tables" => {
                     self.tables = data.as_array().cloned().unwrap_or_default();
@@ -1205,11 +1208,14 @@ impl Desktop {
                     if action == "batch_save" {
                         self.batch_form = None;
                     }
-                    self.status = if supplemented {
-                        "补改已保存，可再次整理批量修改。".into()
-                    } else {
-                        "修改已保存。".into()
-                    };
+                    self.status = "修改已保存。".into();
+                    if supplemented {
+                        self.submit(
+                            "migration_gaps",
+                            json!({"revision":self.revision()}),
+                            "正在核对剩余新版匹配…",
+                        );
+                    }
                 }
                 "combined_save" | "combined_remove" => {
                     self.apply_worker_state(data, edits);
@@ -1240,6 +1246,8 @@ impl Desktop {
                         new: text(&data, "new"),
                         nonce: String::new(),
                         changes: Vec::new(),
+                        whole_tables: Vec::new(),
+                        whole_table: false,
                         error: String::new(),
                     });
                 }
@@ -1250,6 +1258,11 @@ impl Desktop {
                         }
                         f.nonce = text(&data, "nonce");
                         f.changes = list(&data, "changes");
+                        f.whole_tables = slice(&data, "whole_tables")
+                            .iter()
+                            .filter_map(|table| table.as_str().map(str::to_owned))
+                            .collect();
+                        f.whole_table = false;
                         f.error = if f.changes.is_empty() {
                             "所选文本无需修改。".into()
                         } else {
