@@ -58,6 +58,25 @@ fn page_mac(keyed: &Hmac512, cipher: &[u8], iv: &[u8], page: u32) -> Hmac512 {
     mac.update(&page.to_le_bytes());
     mac
 }
+/// Select a key for a saved database by authenticating its first page.
+pub fn matching_key(
+    path: &Path,
+    keys: &[[u8; 32]],
+    control: &Control<'_>,
+) -> Result<Option<[u8; 32]>> {
+    control.check()?;
+    let mut page = [0u8; PAGE];
+    File::open(path)?.read_exact(&mut page)?;
+    let (cipher, reserve) = page.split_at(USABLE);
+    let (iv, signature) = reserve.split_at(16);
+    Ok(keys.iter().copied().find(|key| {
+        let keyed = <Hmac512 as Mac>::new_from_slice(&hkey(key, &cipher[..16])).unwrap();
+        page_mac(&keyed, &cipher[16..], iv, 1)
+            .verify_slice(signature)
+            .is_ok()
+    }))
+}
+
 fn pages(path: &Path) -> Result<u64> {
     let size = path.metadata()?.len();
     if size < PAGE as u64 || !matches!(size % PAGE as u64, 0 | 4) {

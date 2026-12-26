@@ -17,7 +17,9 @@ pub fn baseline_plan(
     control.check()?;
     let folder = baseline::location(live, root)?;
     if !folder.is_dir() {
-        return Err(invalid("没有损坏底稿可重建，请先检查底稿。"));
+        return Err(invalid(
+            "当前游戏版本尚未建立底稿。请在游戏更新完成后重新检查底稿。",
+        ));
     }
     if Baselines::default().resolve(live, root, control).is_ok() {
         return Err(invalid("现有底稿可以通过校验，无需重建。"));

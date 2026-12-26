@@ -667,7 +667,7 @@ fn reviewed_batch_gaps_stay_hidden_after_reopening_and_new_gaps_still_show() {
 }
 
 #[test]
-fn migration_gap_review_only_offers_new_matches_after_a_partial_batch_migrates() {
+fn migration_gap_review_reads_pre_rotation_baselines_and_rejects_corruption() {
     use bajptr_core::{
         codec, database,
         rules::{Evidence, Rules},
@@ -746,6 +746,7 @@ fn migration_gap_review_only_offers_new_matches_after_a_partial_batch_migrates()
     publish_scope_version(&mut f, false);
     fs::write(f.data.join(".gui/rules.tsv"), "").unwrap();
     let mut p = f.ready_project();
+    let history = call(&mut p, "baseline", json!({}));
     let search = call(&mut p, "search", json!({"keyword":"任务"}));
     let index = search["rows"]
         .as_array()
@@ -766,6 +767,30 @@ fn migration_gap_review_only_offers_new_matches_after_a_partial_batch_migrates()
         "baseline_commit",
         json!({"token":ready["baseline_status"]["token"]}),
     );
+    let folder = Path::new(history["folder"].as_str().unwrap());
+    let resource = folder.join(history["resource"].as_str().unwrap());
+    let catalog = folder.join("TableCatalog.bytes");
+    let mut catalog_bytes = fs::read(&catalog).unwrap();
+    let entry = region::parse(&catalog_bytes).unwrap();
+    let plain = f.root.join("history-before-key-rotation.db");
+    let current_key = codec::key(region::KEY).unwrap();
+    codec::decrypt(&resource, &plain, &current_key, &control()).unwrap();
+    let old_key =
+        codec::key("a74336c72d78fb60cd9a8ad9b74bddea14af94dd7c331cee49732841fdc68498").unwrap();
+    let encrypted = f.root.join("history-before-key-rotation.enc");
+    let (_, inspected) =
+        codec::encrypt_checked(&plain, &encrypted, &old_key, &[0; 16], &[], &control()).unwrap();
+    catalog_bytes[entry.crc_offset..entry.crc_offset + 8]
+        .copy_from_slice(&i64::from(inspected.crc).to_le_bytes());
+    fs::write(&catalog, catalog_bytes).unwrap();
+    let saved_resource = folder.join(format!("123456_{}", inspected.crc));
+    let authentic_bytes = fs::read(&encrypted).unwrap();
+    fs::write(&saved_resource, &authentic_bytes).unwrap();
+    let record = folder.join("baseline.json");
+    let mut metadata: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    metadata["db_file"] = json!(saved_resource.file_name().unwrap().to_str().unwrap());
+    fs::write(&record, serde_json::to_vec(&metadata).unwrap()).unwrap();
+
     let migration = call(&mut p, "migration_preview", json!({}));
     let candidate = migration["items"][0]["candidates"]
         .as_array()
@@ -780,8 +805,16 @@ fn migration_gap_review_only_offers_new_matches_after_a_partial_batch_migrates()
     );
     drop(p);
 
+    let mut damaged = authentic_bytes.clone();
+    damaged[codec::PAGE] ^= 1;
+    fs::write(&saved_resource, damaged).unwrap();
     let mut p = f.project();
     let report = call(&mut p, "migration_gaps", json!({}));
+    assert!(report["items"].as_array().unwrap().is_empty());
+    fs::write(&saved_resource, &authentic_bytes).unwrap();
+    let mut p = f.project();
+    let report = call(&mut p, "migration_gaps", json!({}));
+    assert_eq!(report["items"].as_array().unwrap().len(), 1);
     let item = &report["items"][0];
     assert_eq!(item["missing"], 1);
     assert_eq!(item["attention"], 1);
@@ -2980,10 +3013,19 @@ fn stale_confirmation_and_invalid_new_resources_preserve_previous_baseline() {
         .is_err()
     );
     let live = region::locate(f.game.to_str().unwrap()).unwrap();
-    let mut bytes = fs::read(&live.bundle).unwrap();
+    let original = fs::read(&live.bundle).unwrap();
+    let mut bytes = original.clone();
     bytes[200] ^= 1;
     fs::write(&live.bundle, bytes).unwrap();
     let invalid = call(&mut p, "check", json!({}));
+    assert_eq!(invalid["baseline_status"]["state"], "resource_invalid");
+    assert!(
+        invalid["baseline_status"]["resource_error"]
+            .as_str()
+            .unwrap()
+            .contains("HMAC")
+    );
+    assert_eq!(invalid["connected"], false);
     assert!(
         p.dispatch(
             "baseline_commit",
@@ -2993,6 +3035,10 @@ fn stale_confirmation_and_invalid_new_resources_preserve_previous_baseline() {
         .is_err()
     );
     assert!(previous.join("baseline.json").is_file());
+    fs::write(&live.bundle, original).unwrap();
+    let valid = call(&mut p, "check", json!({}));
+    assert_eq!(valid["baseline_status"]["state"], "update");
+    assert!(valid["baseline_status"]["resource_error"].is_null());
     f.unchanged();
 }
 

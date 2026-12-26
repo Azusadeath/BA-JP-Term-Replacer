@@ -193,6 +193,44 @@ impl Baselines {
         Ok(Some(baseline))
     }
 
+    pub(crate) fn open_historical(
+        &self,
+        game: &Game,
+        root: &Path,
+        version: &str,
+        control: &Control<'_>,
+    ) -> Result<Option<bajptr_core::database::Database>> {
+        if !model::is_version(version) || version == region::version(&game.catalog)? {
+            return Err(invalid("历史底稿版本无效。"));
+        }
+        let Some((baseline, entry)) = Self::saved_entry(game, root, version)? else {
+            return Ok(None);
+        };
+        let before = stamp(&baseline.bundle)?;
+        if before.0 != entry.size {
+            return Err(invalid("历史底稿大小与资源目录不符。"));
+        }
+        let keys = [
+            codec::key(region::KEY)?,
+            codec::key(region::PREVIOUS_KEY)?,
+            codec::key(region::HISTORICAL_KEY)?,
+        ];
+        let key = codec::matching_key(&baseline.bundle, &keys, control)?
+            .ok_or_else(|| invalid("历史底稿首个数据库页 HMAC 校验失败。"))?;
+        let db = bajptr_core::database::Database::open_verified_in(
+            &baseline.bundle,
+            &key,
+            control,
+            entry.size,
+            entry.crc,
+            &self.work,
+        )?;
+        if stamp(&baseline.bundle)? != before {
+            return Err(invalid("历史底稿在读取期间发生变化，请重试。"));
+        }
+        Ok(Some(db))
+    }
+
     pub(crate) fn saved_entry(
         game: &Game,
         root: &Path,

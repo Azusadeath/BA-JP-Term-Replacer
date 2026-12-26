@@ -257,17 +257,12 @@ impl Engine {
         }
         for (version, edits) in versions {
             let result = (|| -> Result<()> {
-                let Some(source) = self.baselines.read_saved(&live, root, &version, control)?
+                let Some(db) = self
+                    .baselines
+                    .open_historical(&live, root, &version, control)?
                 else {
                     return Ok(());
                 };
-                let db = database::Database::open_in(
-                    &source.bundle,
-                    true,
-                    &codec::key(region::KEY)?,
-                    control,
-                    &self.baselines.work,
-                )?;
                 for edit in edits {
                     let row = (
                         edit.table.to_string(),
@@ -441,6 +436,15 @@ impl Engine {
         } else {
             "missing"
         };
+        let (state, resource_error) = if matches!(state, "missing" | "update" | "changed") {
+            match self.baselines.checked(&live.bundle, &live.entry, control) {
+                Ok(()) => (state, None),
+                Err(crate::Error::Cancelled) => return Err(crate::Error::Cancelled),
+                Err(error) => ("resource_invalid", Some(error.to_string())),
+            }
+        } else {
+            (state, None)
+        };
         let token = json!({"game":key,"version":version,"identity":identity,"saved":storage::revision(&record)?});
         let marker = fs::read(live.catalog.with_file_name("TableCatalog.hash"))
             .ok()
@@ -452,7 +456,10 @@ impl Engine {
                     .collect::<String>()
             })
             .unwrap_or_else(|| "当前资源版本".into());
-        Ok(json!({"state":state,"token":token,"baseline":saved,"game_version":marker}))
+        Ok(
+            json!({"state":state,"token":token,"baseline":saved,"game_version":marker,
+            "resource_error":resource_error}),
+        )
     }
     pub fn initialize(
         &mut self,
@@ -490,6 +497,10 @@ impl Engine {
         }
         match status["state"].as_str() {
             Some("ready") => self.baselines.resolve(&live, root, control),
+            Some("resource_invalid") => Err(invalid(format!(
+                "当前游戏资源校验失败，无法保存底稿。{}",
+                status["resource_error"].as_str().unwrap_or_default()
+            ))),
             Some("missing" | "update" | "changed") => {
                 self.close();
                 self.baselines
@@ -749,7 +760,10 @@ impl Engine {
                 let mut previous = Vec::new();
                 for source in &item.previous_scopes {
                     control.check()?;
-                    if !model::is_version(&source.snapshot) || source.version == original.version {
+                    if !model::is_version(&source.snapshot)
+                        || !model::is_version(&source.version)
+                        || source.version == original.version
+                    {
                         return Ok(None);
                     }
                     let entries = match snapshots.entry(source.snapshot.clone()) {
@@ -804,23 +818,24 @@ impl Engine {
                     let db = match databases.entry(source.version.clone()) {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => {
-                            let baseline = self.baselines.read_saved(
+                            let db = match self.baselines.open_historical(
                                 &live,
                                 &data.join("backup"),
                                 &source.version,
                                 control,
-                            )?;
-                            let db = baseline
-                                .map(|baseline| {
-                                    database::Database::open_in(
-                                        &baseline.bundle,
-                                        true,
-                                        &codec::key(region::KEY)?,
-                                        control,
-                                        &self.baselines.work,
-                                    )
-                                })
-                                .transpose()?;
+                            ) {
+                                Ok(db) => db,
+                                Err(crate::Error::Cancelled) => {
+                                    return Err(crate::Error::Cancelled);
+                                }
+                                Err(error) => {
+                                    let version = &source.version[..12];
+                                    control.warn(&format!(
+                                        "无法核对批量修改的旧版选区（{version}）：{error}"
+                                    ))?;
+                                    None
+                                }
+                            };
                             entry.insert(db)
                         }
                     };

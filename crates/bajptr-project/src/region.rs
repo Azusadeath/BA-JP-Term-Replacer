@@ -7,7 +7,11 @@ use std::{
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
-pub const KEY: &str = "52c73d09c9ca0b913f67c498e00dfae70e2f45dd3953b37f14d3a286c6df1dd3";
+pub const KEY: &str = "0f82c50a1f0131272729b8b3f56da47f45452f5f98460e1f25c757ebe7e6b975";
+pub(crate) const PREVIOUS_KEY: &str =
+    "52c73d09c9ca0b913f67c498e00dfae70e2f45dd3953b37f14d3a286c6df1dd3";
+pub(crate) const HISTORICAL_KEY: &str =
+    "a74336c72d78fb60cd9a8ad9b74bddea14af94dd7c331cee49732841fdc68498";
 pub const BUNDLES: &str = "BlueArchive_Data/StreamingAssets/TableBundles";
 pub const CATALOG: &str =
     "BlueArchive_Data/StreamingAssets/TableBundles/Catalog/TableCatalog.bytes";

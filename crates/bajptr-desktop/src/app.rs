@@ -16,6 +16,7 @@ pub struct Busy {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ErrorRecovery {
     Baseline,
+    GameResource,
     Records,
 }
 pub struct Desktop {
@@ -919,9 +920,17 @@ impl Desktop {
                         self.connected = false;
                         self.baseline = Value::Null;
                         self.baseline_check = Value::Null;
-                        self.show_recovery_error(message, ErrorRecovery::Baseline);
+                        let recovery = if action == "baseline_commit" {
+                            ErrorRecovery::GameResource
+                        } else {
+                            ErrorRecovery::Baseline
+                        };
+                        self.show_recovery_error(message, recovery);
                     }
-                    "baseline_rebuild_preview" | "baseline" | "restore" => {
+                    "baseline_rebuild_preview" => {
+                        self.show_recovery_error(message, ErrorRecovery::GameResource);
+                    }
+                    "baseline" | "restore" => {
                         self.show_recovery_error(message, ErrorRecovery::Baseline)
                     }
                     "reset_record" => self.show_recovery_error(message, ErrorRecovery::Records),
@@ -1036,6 +1045,21 @@ impl Desktop {
                             } else {
                                 self.background_tables();
                             }
+                        }
+                        "resource_invalid" => {
+                            self.confirm_baseline = None;
+                            self.search = Value::Null.into();
+                            self.selection.clear();
+                            self.preview = None;
+                            self.tables.clear();
+                            let version = text(&self.baseline_check, "game_version");
+                            let cause = text(&self.baseline_check, "resource_error");
+                            let message = format!(
+                                "当前游戏资源（{version}）校验失败，已保留现有底稿。\n{cause}\n请确认游戏更新完成并校验游戏文件。若仍失败，当前资源可能需要新版工具支持。"
+                            );
+                            self.status = "当前游戏资源校验失败。".into();
+                            self.log(message.clone(), Some(crate::logging::Level::Error));
+                            self.show_recovery_error(message, ErrorRecovery::GameResource);
                         }
                         "blocked" => {
                             self.confirm_baseline = None;
@@ -1858,6 +1882,12 @@ mod view_tests {
                 assert!(labels.iter().any(|(text, _)| text == label));
             }
             assert!(!labels.iter().any(|(text, _)| text == "打开数据目录"));
+            app.show_recovery_error("当前游戏资源校验失败".into(), ErrorRecovery::GameResource);
+            for _ in 0..3 {
+                labels = draw(&mut app, vec![]);
+            }
+            assert!(labels.iter().any(|(text, _)| text == "重新检查底稿"));
+            assert!(!labels.iter().any(|(text, _)| text == "尝试重建"));
             app.error = None;
             app.error_recovery = None;
             app.show_recovery_error("记录文件损坏".into(), ErrorRecovery::Records);

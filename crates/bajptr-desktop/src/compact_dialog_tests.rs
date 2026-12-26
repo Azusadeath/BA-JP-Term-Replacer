@@ -385,7 +385,12 @@ fn migration_review_uses_compact_empty_and_single_group_layouts() {
                 "complete: {:?}",
                 complete.window
             );
-            assert!(complete.texts.iter().any(|(text, _, _)| text == "可以保存本次迁移。"));
+            assert!(
+                complete
+                    .texts
+                    .iter()
+                    .any(|(text, _, _)| text == "可以保存本次迁移。")
+            );
         }
     }
 }

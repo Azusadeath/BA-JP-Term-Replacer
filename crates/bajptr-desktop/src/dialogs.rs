@@ -666,6 +666,7 @@ impl Desktop {
             let mut reconnect = false;
             let title = match recovery {
                 Some(ErrorRecovery::Baseline) => "底稿异常",
+                Some(ErrorRecovery::GameResource) => "游戏资源异常",
                 Some(ErrorRecovery::Records) => "记录异常",
                 None => "操作失败",
             };
@@ -700,6 +701,21 @@ impl Desktop {
                                     close = true;
                                 }
                             });
+                        }
+                        Some(ErrorRecovery::GameResource) => {
+                            if primary(
+                                ui,
+                                self.loaded
+                                    && self.busy.is_none()
+                                    && !self.path_dirty
+                                    && !self.game.is_empty(),
+                                "重新检查底稿",
+                            )
+                            .clicked()
+                            {
+                                self.submit("check", json!({}), "正在检查底稿…");
+                                close = true;
+                            }
                         }
                         Some(ErrorRecovery::Records) => {
                             if secondary(ui, self.data_path.is_some(), "打开数据目录").clicked()
@@ -1356,9 +1372,12 @@ impl Desktop {
             self.promotion_missing = None;
         } else if back {
             if self.promotion_missing.is_none() {
-                self.submit("migration_gaps_keep", json!({"nonce":self.promotion_result["review_nonce"],
+                self.submit(
+                    "migration_gaps_keep",
+                    json!({"nonce":self.promotion_result["review_nonce"],
                     "version":self.promotion_result["version"],"revision":self.revision()}),
-                    "正在保存原范围…");
+                    "正在保存原范围…",
+                );
             }
             self.promotion_missing = None;
             self.promotion_error.clear();
@@ -1801,35 +1820,76 @@ impl Desktop {
             let repair = state == "repair";
             let mut open = true;
             let mut close = false;
-            window(if repair {"重建初始底稿"} else if first {"设置初始底稿"} else {"更新初始底稿"},ctx,460.)
-                .open(&mut open)
-                .show(ctx,|ui| {
-                    let (label, value) = if repair {
-                        ("恢复来源", text(&candidate, "source"))
-                    } else {
-                        ("游戏资源", text(&candidate, "game_version"))
-                    };
-                    if !value.is_empty() {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.colored_label(MUTED, label);
-                            ui.strong(value);
-                        });
-                        ui.add_space(8.);
-                    }
-                    ui.label(if repair {
-                        "使用已校验的资源重建，保留原底稿副本。"
-                    } else {
-                        "底稿将记录当前游戏文字，包括已安装的汉化。"
+            window(
+                if repair {
+                    "重建初始底稿"
+                } else if first {
+                    "设置初始底稿"
+                } else {
+                    "更新初始底稿"
+                },
+                ctx,
+                460.,
+            )
+            .open(&mut open)
+            .show(ctx, |ui| {
+                let (label, value) = if repair {
+                    ("恢复来源", text(&candidate, "source"))
+                } else {
+                    ("游戏资源", text(&candidate, "game_version"))
+                };
+                if !value.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(MUTED, label);
+                        ui.strong(value);
                     });
-                    ui.add_space(14.);
-                    ui.horizontal(|ui| {
-                        if primary(ui,!self.write_busy(),if repair {"重建底稿"} else if first {"设为初始底稿"} else {"更新底稿"}).clicked() {
-                            self.submit(if repair {"baseline_rebuild_commit"} else {"baseline_commit"},json!({"token":candidate["token"]}),"正在保存并校验初始底稿…");
-                            close = true;
-                        }
-                        if ui.button(if first {"暂不设置"} else if repair {"暂不重建"} else {"暂不更新"}).clicked() { close = true; }
-                    });
+                    ui.add_space(8.);
+                }
+                ui.label(if repair {
+                    "使用已校验的资源重建，保留原底稿副本。"
+                } else {
+                    "底稿将记录当前游戏文字，包括已安装的汉化。"
                 });
+                ui.add_space(14.);
+                ui.horizontal(|ui| {
+                    if primary(
+                        ui,
+                        !self.write_busy(),
+                        if repair {
+                            "重建底稿"
+                        } else if first {
+                            "设为初始底稿"
+                        } else {
+                            "更新底稿"
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.submit(
+                            if repair {
+                                "baseline_rebuild_commit"
+                            } else {
+                                "baseline_commit"
+                            },
+                            json!({"token":candidate["token"]}),
+                            "正在保存并校验初始底稿…",
+                        );
+                        close = true;
+                    }
+                    if ui
+                        .button(if first {
+                            "暂不设置"
+                        } else if repair {
+                            "暂不重建"
+                        } else {
+                            "暂不更新"
+                        })
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                });
+            });
             if !open || close {
                 self.confirm_baseline = None;
                 if !self.write_busy() {
